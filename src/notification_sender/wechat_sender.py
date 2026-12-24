@@ -7,6 +7,7 @@ Wechat 发送提醒服务
 2. 通过企业微信 Webhook 发送图片消息
 """
 import logging
+import os
 import base64
 import hashlib
 import requests
@@ -116,7 +117,7 @@ class WechatSender:
                         )
                         all_ok = False
                     if i < len(vm_chunks) - 1:
-                        time.sleep(1)
+                        time.sleep(float(os.getenv("WECHAT_CHUNK_INTERVAL", "3.5")))
                 return all_ok
 
         sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
@@ -199,30 +200,37 @@ class WechatSender:
         timeout_seconds: Optional[float] = None,
         already_formatted: bool = False,
     ) -> bool:
-        """发送企业微信消息"""
+        """发送企业微信消息（含 45009 限流退避重试）"""
         payload = self._gen_wechat_payload(content, already_formatted=already_formatted)
-        
-        response = requests.post(
-            self._wechat_url,
-            json=payload,
-            timeout=timeout_seconds or 10,
-            verify=self._webhook_verify_ssl
-        )
-        
-        if response.status_code == 200:
-            result = response.json()
-            if result.get('errcode') == 0:
-                logger.info("WeChat Work message sent successfully")
-                return True
-            else:
+        max_retries = int(os.getenv("WECHAT_RATE_LIMIT_RETRIES", "3"))
+
+        for attempt in range(max_retries + 1):
+            response = requests.post(
+                self._wechat_url,
+                json=payload,
+                timeout=timeout_seconds or 10,
+                verify=self._webhook_verify_ssl
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                if result.get('errcode') == 0:
+                    logger.info("WeChat Work message sent successfully")
+                    return True
+                if result.get('errcode') == 45009 and attempt < max_retries:
+                    wait = 60 * (attempt + 1)
+                    logger.warning("WeChat Work rate limited (45009), retrying in %ss", wait)
+                    time.sleep(wait)
+                    continue
                 logger.error(
                     "WeChat Work returned error: %s",
                     sanitize_webhook_log_text(self._wechat_url, result, response=response, max_len=300),
                 )
                 return False
-        else:
-            logger.error(f"WeChat Work request failed: {response.status_code}")
-            return False
+            else:
+                logger.error(f"WeChat Work request failed: {response.status_code}")
+                return False
+        return False
         
     def _send_wechat_chunked(
         self,
@@ -253,7 +261,7 @@ class WechatSender:
             else:
                 logger.error(f"WeChat Work chunk {i+1}/{total_chunks} send failed")
             if i < total_chunks - 1:
-                time.sleep(1)
+                time.sleep(float(os.getenv("WECHAT_CHUNK_INTERVAL", "3.5")))
         return success_count == len(chunks)
 
     def _gen_wechat_payload(self, content: str, *, already_formatted: bool = False) -> dict:
